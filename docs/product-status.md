@@ -44,16 +44,34 @@ database errors or records in product metadata, events or support requests.
 
 ## Check recovery
 
+If many products lag together, check [controller capacity and queue
+metrics](controller-scale.md) before changing the poll interval.
+
 Product changes enqueue their consumers. Products with inputs, a source, a
 connector or checks also poll every 30 seconds by default. This includes plain
 inputs if a watch notification is lost. Set the controller process variable
 `OBSERVATION_INTERVAL` from `1s` through `30s` to change the interval.
 
 Each observation uses a bounded read budget. A failed dependency read can
-withdraw readiness. When a reconciliation returns an API error, the queue
+withdraw readiness. For an isolated API error, the queue
 backs off from 250 milliseconds, doubling up to the poll interval. At the
 default, seven faster retries precede regular 30-second retries. Success clears
 the failure count. New watch events can trigger earlier checks.
+
+The `api-backoff` OpenFeature flag makes the whole controller slow down when
+Kubernetes refuses every request. It is off by default. Set
+`apiBackoff.enabled=true` in Helm or `API_BACKOFF_ENABLED=true` for the
+controller process and restart it. Without it, every product keeps its own
+retry schedule.
+
+With the flag on, the controller checks an access, transport or server error
+with a direct read of the same product. If that read fails too, it logs one
+message about Kubernetes access and slows the whole worker. It waits 250 ms, then 500 ms,
+1 s, 2 s, 4 s and finally 5 s between attempts. These waits also apply to new
+watch events. A readable product or a successful status write ends this
+pause. Recovery starts at most 200 reconciliations per second until the
+worker is idle for a second. Each reconciliation can make several requests.
+Check the API endpoint and the service account's read and status permissions.
 
 If the controller is stopped or Kubernetes refuses status updates, the last
 stored observation remains visible. Check controller health and API access

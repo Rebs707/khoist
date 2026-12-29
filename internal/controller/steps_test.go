@@ -21,8 +21,25 @@ func TestControllerFaultInventory(t *testing.T) {
 		stage, calls, states string
 		exercise             func(*testing.T)
 	}{
-		{"Reconcile", "reconcile", "", TestProductReadAndWriteErrorsStayPrivate},
-		{"SetupWithManager", "retryLimiter", "", TestRetryBurstIsBounded},
+		{
+			"Reconcile",
+			"waitForAPI finishAPIWork reconcile apiRetry",
+			"",
+			TestProductReadAndWriteErrorsStayPrivate,
+		},
+		{
+			"apiRetry",
+			"apiUnavailable readProduct apiUnavailable resumeAPI",
+			"",
+			TestSharedAPIBackoff,
+		},
+		{"SetupWithManager", "APIBackoffEnabled IndexField retryLimiter", "", func(t *testing.T) {
+			t.Helper()
+			t.Run("backoff", TestAPIBackoffGate)
+			t.Run("index", TestProducerIndexRegistrationFailure)
+			t.Run("retry", TestRetryBurstIsBounded)
+		}},
+		{"indexProductInputs", "resolvedReference", "", TestDependencyIndexSelection},
 		{
 			"DeclaredInputCompatibility",
 			"inputCompatibility",
@@ -40,7 +57,7 @@ func TestControllerFaultInventory(t *testing.T) {
 		},
 		{
 			"requestsForDependency",
-			"List resolvedReference CompositionEnabled",
+			"CompositionEnabled List",
 			"",
 			TestMissedProducerWatch,
 		},
@@ -87,7 +104,12 @@ func TestControllerFaultInventory(t *testing.T) {
 			TestCompositionContractCompatibility,
 		},
 		{"readProduct", "Get", "", TestProducerSnapshotBoundaries},
-		{"updateStatusIfChanged", "Update reportTransitions", "", TestNoSpeculativeEvents},
+		{
+			"updateStatusIfChanged",
+			"Update resumeAPI reportTransitions",
+			"",
+			TestNoSpeculativeEvents,
+		},
 		{"reportTransitions", "Eventf", "", TestSimultaneousUpdates},
 	}
 	calls, reasons := controllerInventory(t)
@@ -146,7 +168,7 @@ func controllerInventory(t *testing.T) (map[string][]string, map[string]bool) {
 		"updateStatusIfChanged Error observationInterval setReadiness setCompositionCondition compositionLimit apiFailureMessage publicLineageURL compatibleVersion",
 	)
 	external := strings.Fields(
-		"Get List Watch Patch Update Delete Create DeleteAllOf Apply Observe ObserveContract Eventf RESTMapper",
+		"Get List Watch Patch Update Delete Create DeleteAllOf Apply Observe ObserveContract Eventf RESTMapper IndexField",
 	)
 	for _, f := range funcs {
 		parent := f.Name.Name
