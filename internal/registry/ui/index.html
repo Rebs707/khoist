@@ -39,19 +39,33 @@
             <input id="namespace-filter" type="text" placeholder="All namespaces" maxlength="63" autocomplete="off" />
             <button type="submit" class="text-button">Apply namespace</button>
           </form>
-          <label for="product-search">Search products</label>
-          <input
-            id="product-search"
-            type="search"
-            placeholder="Name, owner or keyword"
-            autocomplete="off"
-          />
-          <label for="readiness-filter">Readiness</label>
-          <select id="readiness-filter">
-            <option value="all">All products</option>
-            <option value="ready">Ready</option>
-            <option value="unready">Not ready</option>
-          </select>
+          <div>
+            <label for="product-search">Search products</label>
+            <input id="product-search" type="search" placeholder="Name, owner or keyword" maxlength="256" autocomplete="off" />
+          </div>
+          <div class="discovery-filter" hidden>
+            <label for="owner-filter">Owner</label>
+            <input id="owner-filter" type="search" placeholder="All owners" maxlength="256" autocomplete="off" />
+          </div>
+          <div class="discovery-filter" hidden>
+            <label for="kind-filter">Output kind</label>
+            <select id="kind-filter">
+              <option value="">All kinds</option>
+              <option>OpenAPI</option>
+              <option>AsyncAPI</option>
+              <option>GraphQL</option>
+              <option>DCAT</option>
+              <option>ArrowFlight</option>
+            </select>
+          </div>
+          <div>
+            <label for="readiness-filter">Readiness</label>
+            <select id="readiness-filter">
+              <option value="all">All products</option>
+              <option value="ready">Ready</option>
+              <option value="unready">Not ready</option>
+            </select>
+          </div>
         </div>
         <p id="registry-status" class="status" role="status">
           Loading products…
@@ -62,7 +76,9 @@
         <button id="clear-filters" class="text-button" type="button" hidden>
           Clear filters
         </button>
+        <button id="previous-products" class="text-button" type="button" hidden>Previous products</button>
         <div id="data-product-grid" class="product-grid"></div>
+        <button id="next-products" class="text-button" type="button" hidden>Next products</button>
         <p id="discovery-scope" class="status" hidden></p>
         <button id="load-more" class="text-button" type="button" hidden>Load more products</button>
         <noscript
@@ -74,6 +90,7 @@
       <section class="interaction-panel" aria-labelledby="interaction-title">
         <div class="interaction-copy">
           <h2 id="interaction-title" tabindex="-1">Select a product</h2>
+          <button id="back-to-products" type="button" class="text-button" hidden>Back to products</button>
           <p id="interaction-description">
             Inspect ownership, readiness and published APIs.
           </p>
@@ -96,7 +113,7 @@
             </div>
           </dl>
           <p id="readiness-detail" hidden></p>
-          <p id="selection-status" role="status" hidden></p>
+          <p id="selection-status" role="status" tabindex="-1" hidden></p>
           <div id="descriptor-actions" class="descriptor-actions" hidden>
             <a id="product-link">Product link</a>
             <button id="export-descriptor" type="button" class="text-button">Save descriptor</button>
@@ -113,6 +130,8 @@
           >
             <h3 id="interfaces-title">Data interfaces</h3>
             <ul id="product-interfaces"></ul>
+            <p id="copy-status" class="status" role="status"></p>
+            <input id="manual-api" type="text" aria-label="API URL to copy" readonly hidden />
           </section>
           <section
             id="composition-detail"
