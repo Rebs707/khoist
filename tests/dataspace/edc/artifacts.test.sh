@@ -75,12 +75,18 @@ exit 1
 EOF
 
 printf '%s' 'compiled fixture class' >"$scratch/classes/EdcImport.class"
+for class in EdcProof Peer DspHttp ProofIdentity; do
+	printf '%s' "$class" >"$scratch/classes/$class.class"
+done
 edc_class_manifest "$scratch/classes" >"$scratch/manifest"
 [[ -s $scratch/manifest ]]
 (cd "$scratch/classes" && sha256sum --check "$scratch/manifest") >/dev/null
 printf '%s' 'nested fixture class' >"$scratch/classes/EdcImport\$Dataset.class"
 edc_class_manifest "$scratch/classes" >"$scratch/manifest"
-[[ $(wc -l <"$scratch/manifest") -eq 2 ]]
+[[ $(wc -l <"$scratch/manifest") -eq 6 ]]
+mv "$scratch/classes/Peer.class" "$scratch/Peer.class"
+rejected edc_class_manifest "$scratch/classes"
+mv "$scratch/Peer.class" "$scratch/classes/Peer.class"
 printf '%s' 'unrelated class' >"$scratch/classes/Other.class"
 rejected edc_class_manifest "$scratch/classes"
 rm "$scratch/classes/Other.class"

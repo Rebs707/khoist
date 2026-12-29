@@ -56,9 +56,10 @@ released=$(jq -er '.imageReference' "$edc_work/release/release.json")
 cp "$snapshot" "$edc_work/catalog.json"
 cp "$edc_fixture/bindings.json" "$edc_work/bindings.json"
 cp "$edc_fixture/expected.json" "$edc_work/expected.json"
+cp "$edc_fixture/buoy.txt" "$edc_work/buoy.txt"
 mkdir "$edc_work/classes"
 chmod 755 "$edc_work" "$edc_work/classes"
-chmod 644 "$edc_work/catalog.json" "$edc_work/bindings.json" "$edc_work/expected.json"
+chmod 644 "$edc_work/catalog.json" "$edc_work/bindings.json" "$edc_work/expected.json" "$edc_work/buoy.txt"
 
 bounded docker pull --platform linux/amd64 "$toolchain"
 [[ $(bounded docker image inspect "$toolchain" --format '{{.Os}}/{{.Architecture}}') == linux/amd64 ]]
@@ -72,11 +73,11 @@ bounded bash "$edc_fixture/artifacts.sh" libraries "$edc_work/libraries" "$edc_f
 bounded docker run --platform linux/amd64 --pull never --rm --name "$container" --network none \
 	--read-only --cap-drop ALL --security-opt no-new-privileges:true --user "$build_uid:$build_gid" \
 	--memory 512m --cpus 1 --pids-limit 64 --tmpfs /tmp:rw,noexec,nosuid,size=16m \
-	--mount "type=bind,src=$edc_fixture/EdcImport.java,dst=/fixture/EdcImport.java,readonly" \
+	--mount "type=bind,src=$edc_fixture,dst=/fixture,readonly" \
 	--mount "type=bind,src=$edc_work/libraries,dst=/libraries,readonly" \
 	--mount "type=bind,src=$edc_work/classes,dst=/classes" --entrypoint javac "$toolchain" \
 	--release 17 -Xlint:all -Werror -J-Xmx256m -J-XX:ActiveProcessorCount=1 -J-XX:-UsePerfData \
-	-cp '/libraries/*' -d /classes /fixture/EdcImport.java
+	-cp '/libraries/*' -d /classes /fixture/{EdcImport,EdcProof,Peer,DspHttp,ProofIdentity}.java
 bounded bash "$edc_fixture/artifacts.sh" classes "$edc_work/classes" >"$edc_work/classes.sha256"
 
 bounded docker run --platform linux/amd64 --rm --name "$container" --network none --read-only \
@@ -87,24 +88,15 @@ bounded docker run --platform linux/amd64 --rm --name "$container" --network non
 chmod 644 "$edc_work/export.json"
 jq -e '.dataset[0]["@id"]=="urn:example:edc-harbour"' "$edc_work/export.json" >/dev/null
 
-# import_edc executes the real consumer offline, with all mounted inputs and compiled code read-only.
-import_edc() {
-	bounded docker run --platform linux/amd64 --pull never --rm --name "$container" --network none \
-		--read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true \
-		--memory 512m --cpus 1 --pids-limit 64 --tmpfs /tmp:rw,noexec,nosuid,size=16m \
-		--mount "type=bind,src=$edc_work,dst=/input,readonly" \
-		--mount "type=bind,src=$edc_work/libraries,dst=/libraries,readonly" \
-		--mount "type=bind,src=$edc_work/classes,dst=/classes,readonly" \
-		--mount "type=bind,src=$repo_root/internal/dataspace/testdata/dsp-2025-1-err2,dst=/contexts,readonly" \
-		--entrypoint java "$toolchain" -Xmx256m -XX:ActiveProcessorCount=1 -XX:-UsePerfData \
-		-cp '/classes:/libraries/*' EdcImport "/input/${1##*/}" /contexts "/input/${2##*/}"
-}
-import_edc "$edc_work/export.json" "$edc_work/expected.json" >"$edc_work/receipt.json"
-[[ $(jq -er '.inputSha256' "$edc_work/receipt.json") == $(sha256sum "$edc_work/export.json" | cut -d ' ' -f 1) ]]
-jq -e '.compatibility=="incompatible" and .losses==["typed-distribution-id"] and
-  (.datasets|length)==2 and (.expandedDistributionIds|length)==3' "$edc_work/receipt.json" >/dev/null
-# shellcheck source=tests/dataspace/edc/controls.sh
-source "$edc_fixture/controls.sh"
+# Check the complete export in an offline importer before starting either participant.
+# shellcheck source=tests/dataspace/edc/imports.sh
+source "$edc_fixture/imports.sh"
+edc_import_controls
+input_digest=$(jq -er '.inputSha256' "$edc_work/receipt.json")
+# shellcheck source=tests/dataspace/edc/peers.sh
+source "$edc_fixture/peers.sh"
+edc_peers wire
+bounded bash "$edc_fixture/verify-wire.sh" "$edc_work" "$edc_fixture" "$repo_root"
 
 # Recheck complete artifact evidence before emitting the one bounded public receipt.
 bounded bash "$edc_fixture/artifacts.sh" libraries "$edc_work/libraries" "$edc_fixture/dependencies.sha256"
@@ -113,4 +105,4 @@ bounded cmp "$edc_work/classes.sha256" "$edc_work/classes-after.sha256"
 bounded bash "$edc_fixture/receipt.sh" "$edc_work" "$edc_fixture" "$toolchain" "$toolchain_id" \
 	>"$edc_work/final-receipt.json"
 bounded cat "$edc_work/final-receipt.json"
-echo 'PASS: unchanged signed-release export reaches real pinned offline EDC import; identity loss and artifact/input hashes are retained above'
+echo 'PASS: EDC imported the unchanged signed export, negotiated Buoy, verified the pull and denied unauthorized requests'
