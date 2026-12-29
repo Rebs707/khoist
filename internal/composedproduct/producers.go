@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/devantler-tech/khoist/internal/jsoninput"
+	strictjson "sigs.k8s.io/json"
 )
 
 const maxProducerBytes = 1 << 20
@@ -118,7 +120,17 @@ func named(input string, err error) error {
 func (p *Producers) client() (*http.Client, error) {
 	var roots *x509.CertPool
 	if p.authority != "" {
-		content, err := os.ReadFile(p.authority)
+		// Follow Secret rotation symlinks, but never wait for a pipe writer.
+		file, err := os.OpenFile(p.authority, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, errTrust
+		}
+		defer func() { _ = file.Close() }()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, errTrust
+		}
+		content, err := io.ReadAll(file)
 		if err != nil {
 			return nil, errTrust
 		}
@@ -151,9 +163,14 @@ func fetch(ctx context.Context, client *http.Client, address string) ([]byte, er
 		return nil, err
 	}
 	defer func() { _ = response.Body.Close() }()
-	contentType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if response.StatusCode != http.StatusOK || err != nil || contentType != "application/json" ||
-		response.Header.Get("Content-Encoding") != "" {
+	types := response.Header.Values("Content-Type")
+	if response.StatusCode != http.StatusOK || len(types) != 1 ||
+		len(response.Header.Values("Content-Range")) != 0 ||
+		len(response.Header.Values("Content-Encoding")) != 0 {
+		return nil, errAnswer
+	}
+	contentType, _, err := mime.ParseMediaType(types[0])
+	if err != nil || contentType != "application/json" {
 		return nil, errAnswer
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxProducerBytes+1))
@@ -166,38 +183,28 @@ func fetch(ctx context.Context, client *http.Client, address string) ([]byte, er
 	return body, nil
 }
 
-// UnmarshalJSON requires the exact published field names. The default decoding ignores case, so a
-// new field named "ID" would silently replace "id".
-func (r *Row) UnmarshalJSON(body []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return errContract
-	}
-	var id, value *string
-	if json.Unmarshal(fields["id"], &id) != nil || json.Unmarshal(fields["value"], &value) != nil ||
-		id == nil || value == nil {
-		return errContract
-	}
-	r.ID, r.Value = *id, *value
-	return nil
-}
-
-// decodeRows accepts added fields, a compatible change, and rejects missing or renamed ones.
+// decodeRows accepts added fields but requires each published name exactly once.
+// A later duplicate, even one written with escapes, must never replace a value.
 func decodeRows(body []byte) ([]Row, error) {
-	var answer map[string]json.RawMessage
-	if !jsoninput.ValidUnicodeEscapes(body) || json.Unmarshal(body, &answer) != nil {
+	if !jsoninput.ValidUnicodeEscapes(body) {
 		return nil, errContract
 	}
-	var published []*Row
-	if json.Unmarshal(answer["rows"], &published) != nil || published == nil {
+	var answer struct {
+		Rows []struct {
+			ID    *string `json:"id"`
+			Value *string `json:"value"`
+		} `json:"rows"`
+	}
+	issues, err := strictjson.UnmarshalStrict(body, &answer, strictjson.DisallowDuplicateFields)
+	if err != nil || len(issues) != 0 || answer.Rows == nil {
 		return nil, errContract
 	}
-	rows := make([]Row, 0, len(published))
-	for _, row := range published {
-		if row == nil {
+	rows := make([]Row, len(answer.Rows))
+	for i, row := range answer.Rows {
+		if row.ID == nil || row.Value == nil {
 			return nil, errContract
 		}
-		rows = append(rows, *row)
+		rows[i] = Row{ID: *row.ID, Value: *row.Value}
 	}
 	return rows, nil
 }

@@ -212,7 +212,7 @@ func (s *Service) fetch(ctx context.Context, slots chan struct{}) (body []byte, 
 		return nil, "upstream_error"
 	}
 	contentTypes := response.Header.Values("Content-Type")
-	if len(contentTypes) != 1 {
+	if len(contentTypes) != 1 || len(response.Header.Values("Content-Range")) != 0 {
 		return nil, "invalid_response"
 	}
 	contentType, _, err := mime.ParseMediaType(contentTypes[0])
@@ -234,12 +234,12 @@ func (s *Service) fetch(ctx context.Context, slots chan struct{}) (body []byte, 
 
 // record counts all attempts; saturation and caller cancellation are not source health observations.
 func (s *Service) record(operation, result string) {
+	s.observationMu.Lock()
+	defer s.observationMu.Unlock()
 	s.requests.WithLabelValues(operation, result).Inc()
 	if result == "busy" || result == "cancelled" {
 		return
 	}
-	s.observationMu.Lock()
-	defer s.observationMu.Unlock()
 	s.observed.SetToCurrentTime()
 	if result == "success" {
 		s.ready.Set(1)
@@ -249,7 +249,7 @@ func (s *Service) record(operation, result string) {
 }
 
 // Gather holds the observation boundary through metric serialization, so a
-// scrape cannot pair one completed observation's readiness with another's time.
+// scrape sees the result counter, readiness and time for the same completed observation.
 func (s *Service) Gather() ([]*dto.MetricFamily, error) {
 	s.observationMu.Lock()
 	defer s.observationMu.Unlock()
