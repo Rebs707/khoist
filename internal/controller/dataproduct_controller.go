@@ -17,8 +17,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -73,7 +75,8 @@ func (r *DataProductReconciler) requestsForDependency(
 
 	products := &datav1alpha1.DataProductList{}
 	if err := r.List(ctx, products); err != nil {
-		logf.FromContext(ctx).Error(err, "list data products while mapping dependency event")
+		logf.FromContext(ctx).
+			Error(safeAPIError{cause: err}, "list data products while mapping dependency event")
 
 		return nil
 	}
@@ -116,10 +119,19 @@ func (r *DataProductReconciler) requestsForDependency(
 // SetupWithManager registers the product and dependency event watches.
 func (r *DataProductReconciler) SetupWithManager(manager ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(manager).
+		WithOptions(controller.Options{RateLimiter: r.retryLimiter()}).
 		For(&datav1alpha1.DataProduct{}).
 		Watches(&datav1alpha1.DataProduct{}, handler.EnqueueRequestsFromMapFunc(r.requestsForDependency)).
 		Named("data-product").
 		Complete(r)
+}
+
+// Bound the burst of fast retries after a failed API operation. The queue
+// forgets the failure count on success. A long outage must still self-heal.
+func (r *DataProductReconciler) retryLimiter() workqueue.TypedRateLimiter[ctrl.Request] {
+	return workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](
+		250*time.Millisecond, r.observationInterval(),
+	)
 }
 
 // +kubebuilder:rbac:groups=data.devantler.tech,resources=dataproducts,verbs=get;list;watch
@@ -130,8 +142,20 @@ func (r *DataProductReconciler) Reconcile(
 	ctx context.Context,
 	request ctrl.Request,
 ) (ctrl.Result, error) {
+	result, err := r.reconcile(ctx, request)
+	if err != nil {
+		// controller-runtime logs this error and ignores a simultaneous poll.
+		return ctrl.Result{}, safeAPIError{cause: err}
+	}
+	return result, nil
+}
+
+func (r *DataProductReconciler) reconcile(
+	ctx context.Context,
+	request ctrl.Request,
+) (ctrl.Result, error) {
 	product := &datav1alpha1.DataProduct{}
-	if err := r.Get(ctx, request.NamespacedName, product); err != nil {
+	if err := readProduct(ctx, r.Client, request.NamespacedName, product); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
@@ -140,6 +164,24 @@ func (r *DataProductReconciler) Reconcile(
 	}
 	previousStatus := product.DeepCopy().Status
 	result := ctrl.Result{}
+	if !product.DeletionTimestamp.IsZero() {
+		// A finalizer can keep this object visible. Withdraw our previous
+		// observations without touching its independently owned resources.
+		product.Status.Inputs = nil
+		for _, kind := range []string{
+			datav1alpha1.ConditionSourceReady, datav1alpha1.ConditionConnectorReady,
+			datav1alpha1.ConditionContractsReady, datav1alpha1.ConditionCompositionReady,
+		} {
+			meta.RemoveStatusCondition(&product.Status.Conditions, kind)
+		}
+		setReadiness(
+			product,
+			metav1.ConditionFalse,
+			"ProductDeleting",
+			"This product is being deleted.",
+		)
+		return result, r.updateStatusIfChanged(ctx, product, previousStatus)
+	}
 	r.observeConnector(ctx, product)
 	r.observeContracts(ctx, product)
 	sourceObservation := r.observeSource(ctx, product)
@@ -148,15 +190,10 @@ func (r *DataProductReconciler) Reconcile(
 		product.Status.Conditions,
 		datav1alpha1.ConditionCompositionReady,
 	)
-	if composition != nil {
+	// A producer event can be lost when listing consumers fails. Plain
+	// references need the same safety poll as versioned compositions.
+	if len(product.Spec.Inputs) != 0 {
 		result.RequeueAfter = r.observationInterval()
-	}
-	if compositionError != nil {
-		setReadiness(product, metav1.ConditionFalse, composition.Reason, composition.Message)
-		return result, errors.Join(
-			compositionError,
-			r.updateStatusIfChanged(ctx, product, previousStatus),
-		)
 	}
 	if product.Spec.Connector != nil || len(product.Spec.ContractChecks) != 0 {
 		result.RequeueAfter = r.observationInterval()
@@ -170,7 +207,9 @@ func (r *DataProductReconciler) Reconcile(
 				sourceObservation.Reason,
 				sourceObservation.Message,
 			)
-			return result, r.updateStatusIfChanged(ctx, product, previousStatus)
+			return result, errors.Join(
+				compositionError, r.updateStatusIfChanged(ctx, product, previousStatus),
+			)
 		}
 	}
 
@@ -178,10 +217,16 @@ func (r *DataProductReconciler) Reconcile(
 	if composition != nil {
 		if composition.Status != metav1.ConditionTrue {
 			setReadiness(product, metav1.ConditionFalse, composition.Reason, composition.Message)
-			return result, r.updateStatusIfChanged(ctx, product, previousStatus)
+			return result, errors.Join(
+				compositionError, r.updateStatusIfChanged(ctx, product, previousStatus),
+			)
 		}
 		inputs = nil
 	}
+	inputCtx, cancel := context.WithTimeout(ctx, productReadTimeout)
+	defer cancel()
+	// All selected outputs of one producer must exist in the same revision.
+	producers := make(map[client.ObjectKey]*datav1alpha1.DataProduct)
 	for _, input := range inputs {
 		namespace := input.ProductRef.Namespace
 		if namespace == "" {
@@ -197,32 +242,39 @@ func (r *DataProductReconciler) Reconcile(
 			return result, r.updateStatusIfChanged(ctx, product, previousStatus)
 		}
 
-		dependency := &datav1alpha1.DataProduct{}
 		dependencyKey := client.ObjectKey{Name: input.ProductRef.Name, Namespace: namespace}
-		if err := r.Get(ctx, dependencyKey, dependency); err != nil {
-			if apierrors.IsNotFound(err) {
+		dependency := producers[dependencyKey]
+		if dependency == nil {
+			dependency = &datav1alpha1.DataProduct{}
+			if err := readProduct(inputCtx, r.Client, dependencyKey, dependency); err != nil {
+				if apierrors.IsNotFound(err) {
+					setReadiness(
+						product,
+						metav1.ConditionFalse,
+						"DependencyNotFound",
+						fmt.Sprintf(
+							"Input %q references missing DataProduct %s/%s.",
+							input.Name,
+							namespace,
+							input.ProductRef.Name,
+						),
+					)
+
+					return result, r.updateStatusIfChanged(ctx, product, previousStatus)
+				}
+
 				setReadiness(
 					product,
 					metav1.ConditionFalse,
-					"DependencyNotFound",
-					fmt.Sprintf(
-						"Input %q references missing DataProduct %s/%s.",
-						input.Name,
-						namespace,
-						input.ProductRef.Name,
-					),
+					"DependencyUnavailable",
+					fmt.Sprintf("Input %q: %s", input.Name, apiFailureMessage(err)),
 				)
-
-				return result, r.updateStatusIfChanged(ctx, product, previousStatus)
+				return result, errors.Join(
+					err,
+					r.updateStatusIfChanged(ctx, product, previousStatus),
+				)
 			}
-
-			setReadiness(
-				product,
-				metav1.ConditionFalse,
-				"DependencyUnavailable",
-				"A referenced data product could not be observed; check Kubernetes API availability and controller access.",
-			)
-			return result, errors.Join(err, r.updateStatusIfChanged(ctx, product, previousStatus))
+			producers[dependencyKey] = dependency
 		}
 
 		if !producerReady(dependency) {
@@ -381,7 +433,9 @@ func (r *DataProductReconciler) updateStatusIfChanged(
 		return nil
 	}
 
-	return r.Status().Update(ctx, product)
+	writeCtx, cancel := context.WithTimeout(ctx, productReadTimeout)
+	defer cancel()
+	return client.IgnoreNotFound(r.Status().Update(writeCtx, product))
 }
 
 func hasOutput(product *datav1alpha1.DataProduct, outputName string) bool {

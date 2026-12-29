@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	datav1alpha1 "github.com/devantler-tech/khoist/api/v1alpha1"
+	"github.com/devantler-tech/khoist/internal/observed"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,11 +20,25 @@ import (
 )
 
 const (
+	productReadTimeout     = 5 * time.Second
 	maxCompositionProducts = 256
 	maxCompositionEdges    = 1024
 	maxCompositionDepth    = 64
 	maxLineageBytes        = 64 << 10
 )
+
+// readProduct binds every response to both the request and its time budget.
+// The caller's earlier deadline limits a whole input set, including graph reads.
+func readProduct(
+	ctx context.Context,
+	reader client.Reader,
+	key client.ObjectKey,
+	product *datav1alpha1.DataProduct,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, productReadTimeout)
+	defer cancel()
+	return observed.Get(ctx, reader, key, product)
+}
 
 var stableContractVersion = regexp.MustCompile(
 	`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`,
@@ -61,7 +78,7 @@ func (r *DataProductReconciler) observeComposition(
 		)
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, productReadTimeout)
 	defer cancel()
 	graph := &compositionGraph{
 		reader: r.Client,
@@ -103,6 +120,20 @@ func (r *DataProductReconciler) observeComposition(
 				status.Owner = &producer.Spec.Owner
 				status.Output = findOutput(producer, ref.Output)
 				status.Reason = inputCompatibility(input, producer)
+				if !publicLineage(status) {
+					status = datav1alpha1.InputStatus{
+						Name: input.Name, ProductRef: ref, Reason: "DependencyMetadataInvalid",
+					}
+					if observation.reason == "" {
+						observation = compositionObservation{
+							reason: status.Reason,
+							message: fmt.Sprintf(
+								"Input %q needs public identity, owner and output URLs without credentials, query strings or fragments.",
+								input.Name,
+							),
+						}
+					}
+				}
 				if status.Reason == "" && !producerReady(producer) {
 					status.Reason = "DependencyNotReady"
 				}
@@ -157,6 +188,26 @@ func (r *DataProductReconciler) observeComposition(
 	return observation.err
 }
 
+// Lineage is copied to another object's public status. A URL may contain a
+// password or a signed query even when it passed the HTTPS admission rule.
+// Withhold the whole projection instead of manufacturing a different URL.
+func publicLineage(input datav1alpha1.InputStatus) bool {
+	if !strings.HasPrefix(input.ProductID, "urn:") && !publicLineageURL(input.ProductID) {
+		return false
+	}
+	if input.Owner != nil && input.Owner.URL != "" && !publicLineageURL(input.Owner.URL) {
+		return false
+	}
+	return input.Output == nil ||
+		publicLineageURL(input.Output.URL) && publicLineageURL(input.Output.ContractURL)
+}
+
+func publicLineageURL(value string) bool {
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" &&
+		u.User == nil && !strings.ContainsAny(value, "?#\\")
+}
+
 type compositionGraph struct {
 	notReady          *client.ObjectKey
 	reader            client.Reader
@@ -173,7 +224,7 @@ func (g *compositionGraph) visit(
 	product *datav1alpha1.DataProduct,
 	depth int,
 ) compositionObservation {
-	if err := ctx.Err(); err != nil {
+	if err := observed.Err(ctx); err != nil {
 		return compositionObservation{
 			reason:  "DependencyUnavailable",
 			message: "Composition observation timed out; it will be retried.",
@@ -217,7 +268,7 @@ func (g *compositionGraph) visit(
 				return compositionLimit()
 			}
 			producer = &datav1alpha1.DataProduct{}
-			if err := g.reader.Get(ctx, producerKey, producer); err != nil {
+			if err := readProduct(ctx, g.reader, producerKey, producer); err != nil {
 				if apierrors.IsNotFound(err) {
 					g.missing[producerKey] = true
 					return compositionObservation{
@@ -231,9 +282,14 @@ func (g *compositionGraph) visit(
 					}
 				}
 				return compositionObservation{
-					reason:  "DependencyUnavailable",
-					message: "A dependency could not be observed; check Kubernetes API availability and controller access.",
-					err:     err,
+					reason: "DependencyUnavailable",
+					message: fmt.Sprintf(
+						"Input %q on DataProduct %s: %s",
+						input.Name,
+						key,
+						apiFailureMessage(err),
+					),
+					err: err,
 				}
 			}
 			g.products[producerKey] = producer

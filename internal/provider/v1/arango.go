@@ -8,6 +8,7 @@ import (
 
 	arangov1 "github.com/arangodb/kube-arangodb/pkg/apis/deployment/v1"
 	datav1alpha1 "github.com/devantler-tech/khoist/api/v1alpha1"
+	"github.com/devantler-tech/khoist/internal/observed"
 	provisionerv1 "github.com/devantler-tech/khoist/internal/provisioner/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -70,14 +71,13 @@ func (p *ArangoDB) Observe(
 			Kind:    "ArangoDeployment",
 		},
 	)
-	if err := p.Reader.Get(
-		ctx,
+	if err := observed.Get(
+		ctx, p.Reader,
 		client.ObjectKey{Namespace: namespace, Name: ref.Name},
 		resource,
 	); err != nil {
-		return readFailure(
+		return provisionerv1.SourceReadFailure(
 			err,
-			"SourceNotFound",
 			"Install the supported ArangoDB operator and create the referenced ArangoDeployment in this product's namespace.",
 		)
 	}
@@ -109,14 +109,13 @@ func (p *ArangoDB) Observe(
 	}
 	secret := &metav1.PartialObjectMetadata{}
 	secret.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
-	if err := p.Reader.Get(
-		ctx,
+	if err := observed.Get(
+		ctx, p.Reader,
 		client.ObjectKey{Namespace: namespace, Name: source.ConnectionSecretRef.Name},
 		secret,
 	); err != nil {
-		return readFailure(
+		return provisionerv1.PublicationReadFailure(
 			err,
-			"ConnectionNotPublished",
 			"Publish the referenced application password Secret with the Graph publication contract and current source ownership.",
 		)
 	}
