@@ -452,6 +452,10 @@
   ],
   "overrides": [
     {
+      "filename": "cmd/product-check/main_test.go",
+      "words": ["fiel"]
+    },
+    {
       "filename": ".github/workflows/ci.yaml",
       "words": ["untt"]
     },
@@ -523,7 +527,7 @@
     },
     {
       "filename": "cspell.json",
-      "words": ["BootstrapSucceded", "inspecti", "sngl", "untt"],
+      "words": ["BootstrapSucceded", "fiel", "inspecti", "sngl", "untt"],
       "ignoreRegExpList": [
         "/\"\\/(?:[^\"\\\\\\r\\n]|\\\\[^\\r\\n])*\\/[gimu]+\"/g"
       ]
