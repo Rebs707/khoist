@@ -301,7 +301,12 @@ func TestInvalidOptionValueNamesOption(t *testing.T) {
 		},
 		{
 			name: "report-version",
-			args: []string{"--file", "/missing-private-file", "--report-version", "PRIVATE_VERSION"},
+			args: []string{
+				"--file",
+				"/missing-private-file",
+				"--report-version",
+				"PRIVATE_VERSION",
+			},
 			want: "--report-version must be v1 or v2",
 		},
 	}
